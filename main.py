@@ -1,5 +1,5 @@
 from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 import cv2
 import numpy as np
@@ -7,12 +7,23 @@ import io
 import base64
 from processor import ProjectState
 from pydantic import BaseModel
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 app = FastAPI()
 
 # Mount static for JS/CSS
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+# Update Data Models
+class LayerConfig(BaseModel):
+    name: str
+    color: str # Hex string e.g., "#FF0000"
+
+class LayerUpdate(BaseModel):
+    layer_id: int
+    visible: Optional[bool] = None
+    locked: Optional[bool] = None
+    opacity: Optional[float] = None
 
 # Global State (Single user for demo purposes)
 state = ProjectState()
@@ -64,7 +75,7 @@ def get_original_image():
 @app.get("/api/image/mask")
 def get_mask_overlay():
     # Merge layers into a single RGBA image for visualization
-    if not state.image: return JSONResponse({"error": "No image"}, 404)
+    if not state.image.any(): return JSONResponse({"error": "No image"}, 404)
     h, w = state.image.shape[:2]
     
     # Create blank RGBA
@@ -122,3 +133,76 @@ def get_overlay(type: str, t1: int = 100, t2: int = 200, clip: float = 2.0):
     if res is None: return JSONResponse({"error": "No result"}, 404)
     _, encoded = cv2.imencode(".png", res)
     return StreamingResponse(io.BytesIO(encoded.tobytes()), media_type="image/png")
+
+# --- Export Endpoints ---
+
+@app.get("/api/export/binary")
+def export_binary_current():
+    layer = state.get_active_layer()
+    if not layer: raise HTTPException(404, "No active layer")
+    _, encoded = cv2.imencode(".png", layer.data)
+    return StreamingResponse(io.BytesIO(encoded.tobytes()), media_type="image/png")
+
+@app.get("/api/export/indexed")
+def export_indexed():
+    idx_mask = state.get_indexed_mask()
+    if idx_mask is None: raise HTTPException(404, "No data")
+    # Save as PNG (will look black/dark because values are 1, 2, 3...)
+    # We shouldn't normalize it, preserving actual index values is key for scientific use.
+    _, encoded = cv2.imencode(".png", idx_mask)
+    return StreamingResponse(io.BytesIO(encoded.tobytes()), media_type="image/png")
+
+@app.get("/api/export/project")
+def export_project():
+    zip_io = state.export_project_zip()
+    if not zip_io: raise HTTPException(404, "No project")
+    return Response(
+        zip_io.getvalue(), 
+        media_type="application/zip", 
+        headers={"Content-Disposition": "attachment; filename=project.zip"}
+    )
+
+@app.get("/api/layers")
+def get_layers():
+    return {
+        "active_id": state.active_layer_id,
+        "layers": [l.to_dict() for l in state.layers]
+    }
+
+@app.post("/api/layers/add")
+def add_layer(config: LayerConfig):
+    # Convert Hex to RGB
+    h = config.color.lstrip('#')
+    rgb = tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+    
+    state.add_layer(config.name, rgb)
+    return {"status": "ok"}
+
+@app.post("/api/layers/select/{layer_id}")
+def select_layer(layer_id: int):
+    state.active_layer_id = layer_id
+    return {"status": "ok"}
+
+@app.post("/api/layers/delete/{layer_id}")
+def delete_layer(layer_id: int):
+    state.delete_layer(layer_id)
+    return {"status": "ok"}
+
+@app.post("/api/layers/update")
+def update_layer(update: LayerUpdate):
+    layer = state.get_layer(update.layer_id)
+    if layer:
+        if update.visible is not None: layer.visible = update.visible
+        if update.locked is not None: layer.locked = update.locked
+        if update.opacity is not None: layer.opacity = update.opacity
+    return {"status": "ok"}
+
+@app.post("/api/import/mask")
+async def import_mask(file: UploadFile = File(...)):
+    contents = await file.read()
+    nparr = np.frombuffer(contents, np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
+    if img is None: raise HTTPException(400, "Invalid image")
+    
+    state.import_mask_to_active(img)
+    return {"status": "ok"}

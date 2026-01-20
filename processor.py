@@ -1,49 +1,142 @@
 import numpy as np
 import cv2
-from typing import List, Tuple, Optional
+import json
+import io
+import zipfile
+from typing import List, Tuple, Optional, Dict
 import copy
 
 class Layer:
-    def __init__(self, name: str, layer_id: int, shape: Tuple[int, int]):
+    def __init__(self, name: str, layer_id: int, shape: Tuple[int, int], color: Tuple[int, int, int]):
         self.name = name
         self.id = layer_id
         self.visible = True
         self.locked = False
-        self.color = (255, 0, 0)  # Default Red
+        self.opacity = 1.0
+        self.color = color  # RGB
         self.data = np.zeros(shape, dtype=np.uint8)
+
+    def to_dict(self):
+        return {
+            "id": self.id, "name": self.name, 
+            "visible": self.visible, "locked": self.locked,
+            "color": self.color, "opacity": self.opacity
+        }
 
 class ProjectState:
     def __init__(self):
         self.image: Optional[np.ndarray] = None
         self.layers: List[Layer] = []
-        self.active_layer_idx: int = 0
-        self.history: List[List[Layer]] = [] # Simple snapshot history
+        self.active_layer_id: int = 1
+        self.next_layer_id: int = 1
+        self.history: List[List[Layer]] = []
         self.history_idx: int = -1
-        self.cached_overlays = {}
 
     def init_project(self, image: np.ndarray):
         self.image = image
-        self.layers = [Layer("Background", 0, image.shape[:2])]
-        self.active_layer_idx = 0
-        self.save_state()
+        self.layers = []
+        self.history = []
+        self.history_idx = -1
+        self.next_layer_id = 1
+        # Add default class
+        self.add_layer("Class 1", (255, 0, 0))
 
-    def get_active_layer(self) -> Layer:
-        if 0 <= self.active_layer_idx < len(self.layers):
-            return self.layers[self.active_layer_idx]
+    def add_layer(self, name: str, color: Tuple[int, int, int]):
+        if self.image is None: return
+        shape = self.image.shape[:2]
+        new_layer = Layer(name, self.next_layer_id, shape, color)
+        self.layers.append(new_layer)
+        self.active_layer_id = self.next_layer_id
+        self.next_layer_id += 1
+        self.save_state()
+        return new_layer
+
+    def get_layer(self, layer_id: int) -> Optional[Layer]:
+        for l in self.layers:
+            if l.id == layer_id: return l
         return None
 
-    def save_state(self):
-        # Deep copy layers for undo history
-        # (Optimization: In prod, use diffs or disk-based caching)
-        snapshot = [copy.deepcopy(l) for l in self.layers]
+    def get_active_layer(self) -> Optional[Layer]:
+        return self.get_layer(self.active_layer_id)
+
+    def delete_layer(self, layer_id: int):
+        self.layers = [l for l in self.layers if l.id != layer_id]
+        if self.active_layer_id == layer_id and self.layers:
+            self.active_layer_id = self.layers[-1].id
+        self.save_state()
+
+    # --- Export Logic ---
+
+    def get_indexed_mask(self) -> np.ndarray:
+        if self.image is None: return None
+        h, w = self.image.shape[:2]
+        # 0 is background
+        result = np.zeros((h, w), dtype=np.uint8)
         
-        # Truncate redo history
+        # Iterate layers. Later layers overwrite earlier ones.
+        for layer in self.layers:
+            if layer.visible:
+                # Where layer mask is present, set pixel to layer.id
+                result[layer.data > 0] = layer.id
+        return result
+
+    def export_project_zip(self) -> io.BytesIO:
+        """Packages image, metadata, and separate mask files into a ZIP."""
+        if self.image is None: return None
+        
+        mem_zip = io.BytesIO()
+        with zipfile.ZipFile(mem_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            # 1. Save Original Image
+            _, img_encoded = cv2.imencode(".png", self.image)
+            zf.writestr("image.png", img_encoded.tobytes())
+            
+            # 2. Save Metadata
+            meta = {
+                "next_layer_id": self.next_layer_id,
+                "layers": [l.to_dict() for l in self.layers]
+            }
+            zf.writestr("project.json", json.dumps(meta, indent=2))
+            
+            # 3. Save Layer Masks
+            for layer in self.layers:
+                _, mask_encoded = cv2.imencode(".png", layer.data)
+                zf.writestr(f"masks/{layer.id}.png", mask_encoded.tobytes())
+
+        mem_zip.seek(0)
+        return mem_zip
+
+    # --- Import Logic ---
+    
+    def import_mask_to_active(self, mask_img: np.ndarray):
+        layer = self.get_active_layer()
+        if not layer: return
+        
+        # Ensure grayscale and binary
+        if len(mask_img.shape) == 3:
+            mask_img = cv2.cvtColor(mask_img, cv2.COLOR_BGR2GRAY)
+        
+        # Resize if mismatch (naive)
+        if mask_img.shape != layer.data.shape:
+            mask_img = cv2.resize(mask_img, (layer.data.shape[1], layer.data.shape[0]))
+
+        _, binary = cv2.threshold(mask_img, 127, 255, cv2.THRESH_BINARY)
+        
+        # Merge (OR operation)
+        layer.data = cv2.bitwise_or(layer.data, binary)
+        self.save_state()
+
+    # (Keep existing save_state, undo, redo, apply_brush, etc. from previous code)
+    # Ensure apply_brush calls self.get_active_layer() correctly.
+    # ... [Include previous methods here] ...
+    
+    # Re-paste the save_state/undo/redo logic for context if needed, 
+    # ensuring deepcopy copies the specific Layer class attributes correctly.
+    def save_state(self):
+        snapshot = [copy.deepcopy(l) for l in self.layers]
         if self.history_idx < len(self.history) - 1:
             self.history = self.history[:self.history_idx + 1]
-            
         self.history.append(snapshot)
         self.history_idx += 1
-        # Limit history size
         if len(self.history) > 20:
             self.history.pop(0)
             self.history_idx -= 1
@@ -58,19 +151,14 @@ class ProjectState:
             self.history_idx += 1
             self.layers = [copy.deepcopy(l) for l in self.history[self.history_idx]]
 
-    # --- Tool Implementations ---
-
+    # Re-implement apply_brush to ensure it uses the new architecture
     def apply_brush(self, points: List[Tuple[int, int]], size: int, is_eraser: bool):
         layer = self.get_active_layer()
         if not layer or layer.locked: return
-        
         val = 0 if is_eraser else 255
-        # Draw on mask
         for i in range(len(points) - 1):
             cv2.line(layer.data, points[i], points[i+1], val, size)
-        
         self.save_state()
-
     def apply_flood_fill(self, seed: Tuple[int, int], threshold: int, connectivity: int, 
                          min_area: int, max_area: int, use_edge_stop: bool):
         layer = self.get_active_layer()

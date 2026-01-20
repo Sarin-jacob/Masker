@@ -1,2 +1,4 @@
 *lock
 .venv
+__pycache__
+test*
