@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Server-Side Segmentation</title>
+    <style>
+        :root { --bg: #1e1e1e; --panel: #2d2d2d; --accent: #007acc; --text: #e0e0e0; }
+        body { margin: 0; background: var(--bg); color: var(--text); font-family: sans-serif; display: flex; height: 100vh; overflow: hidden; }
+        
+        /* Layout */
+        .sidebar { width: 280px; background: var(--panel); padding: 10px; display: flex; flex-direction: column; gap: 10px; border-right: 1px solid #444; overflow-y: auto; }
+        .canvas-area { flex-grow: 1; position: relative; overflow: hidden; background: #111; display: flex; align-items: center; justify-content: center; }
+        
+        /* Canvas Stack */
+        #canvas-container { position: relative; box-shadow: 0 0 20px rgba(0,0,0,0.5); transform-origin: 0 0; }
+        canvas { position: absolute; top: 0; left: 0; pointer-events: none; }
+        #interaction-layer { pointer-events: auto; } /* Only top captures mouse */
+
+        /* UI Elements */
+        h3 { margin: 5px 0; border-bottom: 1px solid #555; padding-bottom: 5px; font-size: 0.9em; text-transform: uppercase; color: #888; }
+        .tool-btn { background: #444; border: 1px solid #555; color: white; padding: 8px; width: 100%; cursor: pointer; text-align: left; margin-bottom: 4px; }
+        .tool-btn.active { background: var(--accent); border-color: var(--accent); }
+        .tool-btn:hover { background: #555; }
+        
+        input[type="range"], input[type="number"] { width: 100%; background: #222; border: 1px solid #444; color: white; padding: 4px; }
+        .row { display: flex; gap: 5px; align-items: center; justify-content: space-between; font-size: 0.8em; margin-bottom: 5px; }
+        
+        /* Layers List */
+        .layer-item { background: #333; padding: 5px; border-left: 3px solid transparent; cursor: pointer; display: flex; justify-content: space-between; }
+        .layer-item.active { background: #444; border-left-color: var(--accent); }
+        
+        /* Utility */
+        #status-bar { position: absolute; bottom: 0; right: 0; background: rgba(0,0,0,0.7); padding: 5px 10px; font-family: monospace; font-size: 12px; pointer-events: none; }
+        .spinner { border: 3px solid #f3f3f3; border-top: 3px solid var(--accent); border-radius: 50%; width: 20px; height: 20px; animation: spin 1s linear infinite; display: none; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+<div class="sidebar">
+    <div style="display: flex; justify-content: space-between; align-items: center;">
+        <h2>Segmentor</h2>
+        <div id="loading" class="spinner"></div>
+    </div>
+
+    <div>
+        <input type="file" id="upload-input" accept="image/*" style="display: none">
+        <button class="tool-btn" onclick="document.getElementById('upload-input').click()"> Upload Image</button>
+    </div>
+
+    <h3>Tools</h3>
+    <button class="tool-btn active" onclick="setTool('brush')"> Brush (B)</button>
+    <button class="tool-btn" onclick="setTool('eraser')"> Eraser (E)</button>
+    <button class="tool-btn" onclick="setTool('fill')"> Flood Fill (F)</button>
+    <button class="tool-btn" onclick="setTool('pan')"> Pan/Zoom (Space)</button>
+
+    <h3>Tool Settings</h3>
+    <div id="brush-settings">
+        <div class="row"><span>Size: <span id="val-size">10</span>px</span> <input type="range" id="brush-size" min="1" max="100" value="10"></div>
+    </div>
+    <div id="fill-settings" style="display: none;">
+        <div class="row"><span>Thresh:</span> <input type="number" id="fill-thresh" value="10" style="width: 50px"></div>
+        <div class="row"><span>Connect:</span> <select id="fill-conn" style="background:#222; color:white;"><option value="4">4</option><option value="8">8</option></select></div>
+        <div class="row"><label><input type="checkbox" id="fill-edge"> Stop at Edges</label></div>
+    </div>
+
+    <h3>Processing</h3>
+    <div class="row">
+        <button class="tool-btn" style="width: 48%" onclick="applyMorph('open')">Open</button>
+        <button class="tool-btn" style="width: 48%" onclick="applyMorph('close')">Close</button>
+    </div>
+    <div class="row">
+        <button class="tool-btn" style="width: 48%" onclick="applyMorph('fill_holes')">Fill Holes</button>
+    </div>
+
+    <h3>Overlays</h3>
+    <div class="row">
+        <label><input type="checkbox" onchange="toggleOverlay('canny', this.checked)"> Canny Edges</label>
+    </div>
+    <div class="row">
+        <label><input type="checkbox" onchange="toggleOverlay('clahe', this.checked)"> CLAHE Contrast</label>
+    </div>
+
+    <div style="margin-top: auto;">
+        <button class="tool-btn" onclick="serverAction('history/undo')">↩ Undo (Ctrl+Z)</button>
+        <button class="tool-btn" onclick="serverAction('history/redo')">↪ Redo (Ctrl+Y)</button>
+    </div>
+</div>
+
+<div class="canvas-area" id="canvas-area">
+    <div id="canvas-container">
+        <canvas id="img-layer"></canvas>     <canvas id="overlay-layer"></canvas> <canvas id="mask-layer"></canvas>    <canvas id="interaction-layer"></canvas> </div>
+    <div id="status-bar">Ready</div>
+</div>
+
+<script>
+    // --- State ---
+    const state = {
+        tool: 'brush',
+        brushSize: 10,
+        isDrawing: false,
+        zoom: 1,
+        pan: {x: 0, y: 0},
+        imgSize: {w: 0, h: 0},
+        strokePath: []
+    };
+
+    // --- DOM Elements ---
+    const container = document.getElementById('canvas-container');
+    const ctxImg = document.getElementById('img-layer').getContext('2d');
+    const ctxMask = document.getElementById('mask-layer').getContext('2d');
+    const ctxInteract = document.getElementById('interaction-layer').getContext('2d');
+    const overlayImg = new Image();
+
+    // --- Initialization ---
+    document.getElementById('upload-input').addEventListener('change', uploadImage);
+    document.getElementById('brush-size').addEventListener('input', (e) => {
+        state.brushSize = parseInt(e.target.value);
+        document.getElementById('val-size').innerText = state.brushSize;
+    });
+
+    async function uploadImage(e) {
+        const file = e.target.files[0];
+        const formData = new FormData();
+        formData.append('file', file);
+        
+        setLoading(true);
+        const res = await fetch('/api/upload', { method: 'POST', body: formData });
+        const data = await res.json();
+        
+        state.imgSize.w = data.width;
+        state.imgSize.h = data.height;
+        resizeCanvases(data.width, data.height);
+        
+        // Load Image
+        const img = new Image();
+        img.onload = () => {
+            ctxImg.drawImage(img, 0, 0);
+            refreshMask();
+            setLoading(false);
+        };
+        img.src = '/api/image/original?t=' + Date.now();
+        
+        // Reset View
+        state.zoom = 1;
+        state.pan = {x: 0, y: 0};
+        updateTransform();
+    }
+
+    function resizeCanvases(w, h) {
+        const ids = ['img-layer', 'overlay-layer', 'mask-layer', 'interaction-layer'];
+        container.style.width = w + 'px';
+        container.style.height = h + 'px';
+        ids.forEach(id => {
+            const c = document.getElementById(id);
+            c.width = w;
+            c.height = h;
+        });
+    }
+
+    function refreshMask() {
+        const img = new Image();
+        img.onload = () => {
+            ctxMask.clearRect(0, 0, state.imgSize.w, state.imgSize.h);
+            ctxMask.drawImage(img, 0, 0);
+        };
+        img.src = '/api/image/mask?t=' + Date.now();
+    }
+
+    // --- Tool Logic ---
+    function setTool(t) {
+        state.tool = t;
+        document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
+        event.target.classList.add('active'); // Approximate active state logic
+        
+        document.getElementById('brush-settings').style.display = (t === 'brush' || t === 'eraser') ? 'block' : 'none';
+        document.getElementById('fill-settings').style.display = (t === 'fill') ? 'block' : 'none';
+    }
+
+    // --- Interaction ---
+    const iCanvas = document.getElementById('interaction-layer');
+    
+    // Convert Mouse Event to Canvas Coords
+    function getCoords(e) {
+        const rect = iCanvas.getBoundingClientRect();
+        const scaleX = iCanvas.width / rect.width;
+        const scaleY = iCanvas.height / rect.height;
+        return {
+            x: Math.round((e.clientX - rect.left) * scaleX),
+            y: Math.round((e.clientY - rect.top) * scaleY)
+        };
+    }
+
+    iCanvas.addEventListener('mousedown', e => {
+        if(state.tool === 'pan') {
+            state.isPanning = true;
+            state.lastPan = {x: e.clientX, y: e.clientY};
+            return;
+        }
+        
+        const {x, y} = getCoords(e);
+        
+        if (state.tool === 'fill') {
+            triggerFloodFill(x, y);
+            return;
+        }
+        
+        state.isDrawing = true;
+        state.strokePath = [[x, y]];
+        
+        // Draw visual feedback
+        ctxInteract.lineCap = 'round';
+        ctxInteract.lineJoin = 'round';
+        ctxInteract.lineWidth = state.brushSize;
+        ctxInteract.strokeStyle = (state.tool === 'eraser') ? 'rgba(255,255,255,0.5)' : 'rgba(255, 0, 0, 0.5)';
+        ctxInteract.beginPath();
+        ctxInteract.moveTo(x, y);
+    });
+
+    iCanvas.addEventListener('mousemove', e => {
+        const {x, y} = getCoords(e);
+        document.getElementById('status-bar').innerText = `X: ${x}, Y: ${y} | Val: ...`;
+
+        if (state.isPanning) {
+            const dx = e.clientX - state.lastPan.x;
+            const dy = e.clientY - state.lastPan.y;
+            state.pan.x += dx;
+            state.pan.y += dy;
+            state.lastPan = {x: e.clientX, y: e.clientY};
+            updateTransform();
+            return;
+        }
+
+        if (!state.isDrawing) return;
+        
+        state.strokePath.push([x, y]);
+        ctxInteract.lineTo(x, y);
+        ctxInteract.stroke();
+    });
+
+    window.addEventListener('mouseup', () => {
+        state.isPanning = false;
+        if (!state.isDrawing) return;
+        state.isDrawing = false;
+        ctxInteract.clearRect(0, 0, state.imgSize.w, state.imgSize.h);
+        
+        // Commit to server
+        commitBrush();
+    });
+
+    // Zoom
+    iCanvas.addEventListener('wheel', e => {
+        e.preventDefault();
+        const delta = e.deltaY > 0 ? 0.9 : 1.1;
+        state.zoom *= delta;
+        updateTransform();
+    });
+
+    function updateTransform() {
+        container.style.transform = `translate(${state.pan.x}px, ${state.pan.y}px) scale(${state.zoom})`;
+    }
+
+    // --- API Calls ---
+
+    async function commitBrush() {
+        setLoading(true);
+        await fetch('/api/tool/brush', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+                points: state.strokePath,
+                size: state.brushSize,
+                is_eraser: (state.tool === 'eraser')
+            })
+        });
+        refreshMask();
+        setLoading(false);
+    }
+
+    async function triggerFloodFill(x, y) {
+        setLoading(true);
+        const thresh = parseInt(document.getElementById('fill-thresh').value);
+        const conn = parseInt(document.getElementById('fill-conn').value);
+        const edge = document.getElementById('fill-edge').checked;
+        
+        await fetch('/api/tool/floodfill', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+                seed: [x, y],
+                threshold: thresh,
+                connectivity: conn,
+                min_area: 1,
+                max_area: 9999999,
+                edge_stop: edge
+            })
+        });
+        refreshMask();
+        setLoading(false);
+    }
+
+    async function applyMorph(op) {
+        setLoading(true);
+        await fetch('/api/tool/morph', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ operation: op, kernel_size: 5 })
+        });
+        refreshMask();
+        setLoading(false);
+    }
+
+    async function toggleOverlay(type, active) {
+        const cvs = document.getElementById('overlay-layer');
+        const ctx = cvs.getContext('2d');
+        ctx.clearRect(0,0,cvs.width, cvs.height);
+        
+        if (!active) return;
+        
+        setLoading(true);
+        const img = new Image();
+        img.onload = () => {
+            ctx.globalAlpha = 0.5; // Overlay opacity
+            ctx.drawImage(img, 0, 0);
+            ctx.globalAlpha = 1.0;
+            setLoading(false);
+        };
+        img.src = `/api/overlay/${type}?t=` + Date.now();
+    }
+    
+    async function serverAction(endpoint) {
+        await fetch(`/api/${endpoint}`, { method: 'POST' });
+        refreshMask();
+    }
+
+    function setLoading(isLoading) {
+        document.getElementById('loading').style.display = isLoading ? 'block' : 'none';
+    }
+    
+    // Keyboard Shortcuts
+    window.addEventListener('keydown', (e) => {
+        if(e.key === 'b') setTool('brush');
+        if(e.key === 'e') setTool('eraser');
+        if(e.key === 'f') setTool('fill');
+        if(e.key === ' ') setTool('pan');
+        if((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); serverAction('history/undo'); }
+        if((e.ctrlKey || e.metaKey) && e.key === 'y') { e.preventDefault(); serverAction('history/redo'); }
+    });
+
+</script>
+</body>
+</html>
